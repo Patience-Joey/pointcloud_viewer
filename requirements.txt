@@ -1,0 +1,17 @@
+# Point Cloud Viewer Dependencies
+# Core dependencies for point cloud processing and visualization
+
+# Numerical computing
+numpy>=1.20.0
+
+# 3D visualization
+open3d>=0.15.0
+
+# GUI framework
+PyQt5>=5.15.0
+
+# 2D plotting and visualization
+matplotlib>=3.5.0
+
+# Python standard libraries (included with Python)
+# - sys, os, threading, glob, struct, abc, typing (built-in)
