@@ -7,10 +7,11 @@ import numpy as np
 from typing import Tuple, Optional, List
 from .base_loader import BaseLoader
 from .kitti_loader import KittiLoader
+from .kitti_processed_loader import KittiProcessedLoader
 from .nclt_loader import NcltLoader
 from .oxford_loader import OxfordLoader
 from .boreas_loader import BoreasLoader
-from .generic_loader import XyzFloat32Loader, XyzFloat64Loader, XyziFloat32Loader
+from .boreas_processed_loader import BoreasProcessedLoader
 
 
 class LoaderManager:
@@ -20,25 +21,23 @@ class LoaderManager:
         # Initialize all available loaders
         # Order matters: more specific loaders first, generic ones last
         self.loaders = [
+            BoreasProcessedLoader(), # Try MinkLoc3D processed format first (very specific)
+            KittiProcessedLoader(),  # Try processed KITTI (specific)
+            NcltLoader(),            # Try standard NCLT
+            BoreasLoader(),          # Try standard Boreas before Oxford
             KittiLoader(),
-            NcltLoader(),
             OxfordLoader(),
-            BoreasLoader(),
-            XyziFloat32Loader(),
-            XyzFloat64Loader(),
-            XyzFloat32Loader(),
         ]
-        
+
         # Create a mapping for manual format selection
         self.format_mapping = {
             'auto': self.auto_detect_and_load,
             'kitti': KittiLoader(),
+            'kitti_processed': KittiProcessedLoader(),
+            'boreas_processed': BoreasProcessedLoader(),
             'nclt': NcltLoader(),
             'oxford': OxfordLoader(),
             'boreas': BoreasLoader(),
-            'xyz_float32': XyzFloat32Loader(),
-            'xyz_float64': XyzFloat64Loader(),
-            'xyzi_float32': XyziFloat32Loader(),
         }
     
     def get_available_formats(self) -> List[str]:

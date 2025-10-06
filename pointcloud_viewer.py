@@ -6,338 +6,19 @@ Interactive 3D point cloud visualization tool for various binary formats
 
 import sys
 import os
-import numpy as np
-import open3d as o3d
+import glob
+import gc
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QVBoxLayout, QHBoxLayout, 
                             QPushButton, QListWidget, QLabel, QSlider, QComboBox,
                             QWidget, QFileDialog, QTextEdit, QSplitter, QGroupBox,
-                            QProgressBar, QCheckBox, QSpinBox, QDoubleSpinBox)
-from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer
-from PyQt5.QtGui import QFont
-import matplotlib.pyplot as plt
-from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
-from matplotlib.figure import Figure
-import threading
-import glob
+                            QProgressBar, QCheckBox, QSpinBox, QDoubleSpinBox, QMessageBox)
+from PyQt5.QtCore import Qt, QTimer
 
 from loaders import LoaderManager
+from widgets import Open3DWidget, MatplotlibWidget
+from threads import LoadPointCloudThread
 
 
-class LoadPointCloudThread(QThread):
-    """Asynchronous point cloud loading thread"""
-    finished = pyqtSignal(object, object, str)  # xyz, intensity, format_name
-    error = pyqtSignal(str)
-    progress = pyqtSignal(int)
-    
-    def __init__(self, file_path, format_type='auto'):
-        super().__init__()
-        self.file_path = file_path
-        self.format_type = format_type
-        self.loader_manager = LoaderManager()
-    
-    def run(self):
-        try:
-            self.progress.emit(25)
-            xyz, intensity, format_name = self.loader_manager.load_pointcloud(self.file_path, self.format_type)
-            self.progress.emit(75)
-            self.finished.emit(xyz, intensity, format_name)
-            self.progress.emit(100)
-        except Exception as e:
-            self.error.emit(str(e))
-
-class Open3DWidget(QWidget):
-    """Open3D visualization widget embedded in Qt"""
-    
-    def __init__(self):
-        super().__init__()
-        self.vis = None
-        self.pcd = None
-        self.coordinate_frame = None
-        self.show_axes = False
-        self.is_3d_view_open = False  # 添加状态跟踪
-        self.auto_open_timer = None  # 添加定时器
-        self.setup_ui()
-        
-    def setup_ui(self):
-        layout = QVBoxLayout()
-        
-        # Control buttons
-        controls = QHBoxLayout()
-        
-        self.reset_view_btn = QPushButton("Reset View")
-        self.screenshot_btn = QPushButton("Screenshot")
-        self.show_axes_btn = QPushButton("Show Axes")
-        self.fullscreen_btn = QPushButton("Interactive 3D View")
-        
-        controls.addWidget(self.reset_view_btn)
-        controls.addWidget(self.screenshot_btn)
-        controls.addWidget(self.show_axes_btn)
-        controls.addWidget(self.fullscreen_btn)
-        controls.addStretch()
-        
-        layout.addLayout(controls)
-        
-        # Open3D display area placeholder
-        self.o3d_placeholder = QLabel("Open3D 3D Point Cloud Display Area\nPlease load a point cloud file")
-        self.o3d_placeholder.setAlignment(Qt.AlignCenter)
-        self.o3d_placeholder.setStyleSheet("border: 2px dashed #aaa; background-color: #f5f5f5;")
-        self.o3d_placeholder.setMinimumHeight(400)
-        
-        layout.addWidget(self.o3d_placeholder)
-        self.setLayout(layout)
-        
-        # Connect signals
-        self.reset_view_btn.clicked.connect(self.reset_view)
-        self.screenshot_btn.clicked.connect(self.take_screenshot)
-        self.show_axes_btn.clicked.connect(self.toggle_axes)
-        self.fullscreen_btn.clicked.connect(self.show_interactive_view)
-    
-    def close_3d_view(self):
-        """强制关闭3D视图状态，为新点云做准备"""
-        self.is_3d_view_open = False
-        # 取消待执行的自动打开定时器
-        if self.auto_open_timer is not None:
-            self.auto_open_timer.stop()
-            self.auto_open_timer = None
-    
-    def _safe_show_interactive_view(self):
-        """安全的3D视图打开方法，用于定时器回调"""
-        try:
-            if self.pcd is not None and not self.is_3d_view_open:
-                self.show_interactive_view()
-        except Exception as e:
-            print(f"Error in auto-opening 3D view: {e}")
-        finally:
-            # 清理定时器引用
-            if self.auto_open_timer is not None:
-                self.auto_open_timer = None
-    
-    def update_pointcloud(self, xyz, intensity=None, point_size=2.0, color_mode='Height (Z)'):
-        """Update point cloud display with enhanced coloring options"""
-        try:
-            # 如果有新的点云加载，重置3D视图状态
-            self.close_3d_view()
-            
-            # Store current settings
-            self.current_point_size = point_size
-            self.current_color_mode = color_mode
-            
-            self.pcd = o3d.geometry.PointCloud()
-            self.pcd.points = o3d.utility.Vector3dVector(xyz)
-            
-            # Apply coloring based on selected mode
-            if color_mode == 'Intensity' and intensity is not None:
-                # Color by intensity
-                intensity_norm = (intensity - intensity.min()) / (intensity.max() - intensity.min() + 1e-8)
-                colors = plt.cm.plasma(intensity_norm)[:, :3]  # Use plasma colormap for intensity
-            elif color_mode == 'Distance':
-                # Color by distance from origin
-                distances = np.sqrt(np.sum(xyz**2, axis=1))
-                dist_norm = (distances - distances.min()) / (distances.max() - distances.min() + 1e-8)
-                colors = plt.cm.jet(dist_norm)[:, :3]  # Use jet colormap for distance
-            elif color_mode == 'Uniform':
-                # Uniform white color
-                colors = np.ones((len(xyz), 3)) * 0.8  # Light gray
-            else:  # Default: Height (Z)
-                # Color by height (Z coordinate) - enhanced
-                z_norm = (xyz[:, 2] - xyz[:, 2].min()) / (xyz[:, 2].max() - xyz[:, 2].min() + 1e-8)
-                colors = plt.cm.viridis(z_norm)[:, :3]  # Use viridis for height
-            
-            self.pcd.colors = o3d.utility.Vector3dVector(colors)
-            
-            # Estimate normals for better shading (optional, can be slow for large clouds)
-            try:
-                if len(xyz) < 100000:  # Only for smaller point clouds
-                    self.pcd.estimate_normals()
-                    self.pcd.normalize_normals()
-            except:
-                pass
-            
-            # Create coordinate frame for reference
-            bbox = self.pcd.get_axis_aligned_bounding_box()
-            bbox_size = bbox.get_extent().max()
-            frame_size = bbox_size * 0.1
-            self.coordinate_frame = o3d.geometry.TriangleMesh.create_coordinate_frame(size=frame_size)
-            
-            # Update placeholder text with enhanced info
-            self.o3d_placeholder.setText(f"Point cloud loaded: {len(xyz):,} points\nColor mode: {color_mode}\nPoint size: {point_size:.1f}\n\nAuto-opening 3D view...\n\nMouse Controls:\n• Left Mouse: Rotate view\n• Mouse Wheel: Zoom in/out\n• Shift + Left Mouse: Pan\n• Ctrl + Left Mouse: Roll view\n• R: Reset view\n• H: Toggle help")
-            
-            # 自动打开3D视角 - 只在没有3D窗口打开时才自动打开
-            if not self.is_3d_view_open:
-                # 先取消之前的定时器（如果存在）
-                if self.auto_open_timer is not None:
-                    self.auto_open_timer.stop()
-                    self.auto_open_timer = None
-                
-                # 使用Qt定时器延迟打开3D视角
-                from PyQt5.QtCore import QTimer
-                self.auto_open_timer = QTimer()
-                self.auto_open_timer.setSingleShot(True)
-                self.auto_open_timer.timeout.connect(self._safe_show_interactive_view)
-                self.auto_open_timer.start(500)  # 500ms延迟
-            
-        except Exception as e:
-            self.o3d_placeholder.setText(f"Display error: {str(e)}")
-    
-    def show_interactive_view(self):
-        """Show interactive Open3D window with enhanced visualization quality"""
-        if self.pcd is not None and not self.is_3d_view_open:
-            self.is_3d_view_open = True  # 标记3D视图已打开
-            
-            try:
-                geometries = [self.pcd]
-                
-                if self.show_axes:
-                    geometries.append(self.coordinate_frame)
-                
-                # Create custom visualizer for better control
-                vis = o3d.visualization.Visualizer()
-                vis.create_window(
-                    window_name="Interactive Point Cloud Viewer - Enhanced Quality",
-                    width=1200,
-                    height=900,
-                    left=50,
-                    top=50
-                )
-                
-                # Add geometries
-                for geom in geometries:
-                    vis.add_geometry(geom)
-                
-                # Get render option and enhance quality
-                render_option = vis.get_render_option()
-                
-                # Enhance point cloud rendering - use current point size setting
-                render_option.point_size = self.current_point_size if hasattr(self, 'current_point_size') else 2.0
-                render_option.point_color_option = o3d.visualization.PointColorOption.Default
-                render_option.background_color = np.array([0.05, 0.05, 0.05])  # Dark background
-                
-                # Enable high-quality rendering
-                render_option.light_on = True
-                render_option.show_coordinate_frame = self.show_axes
-                
-                # Anti-aliasing and smooth rendering
-                try:
-                    # These may not be available in all Open3D versions
-                    render_option.point_show_normal = False
-                    render_option.mesh_show_wireframe = False
-                    render_option.mesh_show_back_face = False
-                except:
-                    pass
-                
-                # Set camera position for better initial view
-                ctr = vis.get_view_control()
-                
-                # Get point cloud bounds for better camera positioning
-                bbox = self.pcd.get_axis_aligned_bounding_box()
-                center = bbox.get_center()
-                
-                # Set initial camera position - view from diagonal top-down
-                ctr.set_front([0.4, 0.4, 0.8])  # View from top-front-right, looking down
-                ctr.set_lookat(center)
-                ctr.set_up([0, 0, 1])  # Z-up
-                ctr.set_zoom(0.7)  # Slightly closer view
-                
-                # Run the visualizer (这会阻塞直到窗口关闭)
-                vis.run()
-                vis.destroy_window()
-                
-            except Exception as e:
-                print(f"Error in 3D view: {e}")
-            finally:
-                self.is_3d_view_open = False  # 重置状态
-                
-        elif self.is_3d_view_open:
-            print("3D view is already open, please close it first")
-        else:
-            print("No point cloud loaded")
-    
-    def toggle_axes(self):
-        """Toggle coordinate axes display"""
-        self.show_axes = not self.show_axes
-        if self.show_axes:
-            self.show_axes_btn.setText("Hide Axes")
-        else:
-            self.show_axes_btn.setText("Show Axes")
-    
-    def reset_view(self):
-        """Reset view (placeholder for future implementation)"""
-        self.o3d_placeholder.setText(self.o3d_placeholder.text() + "\n\nView reset - reopen Interactive 3D View to see changes")
-    
-    def take_screenshot(self):
-        """Take screenshot"""
-        filename, _ = QFileDialog.getSaveFileName(self, "Save Screenshot", "pointcloud_screenshot.png", "PNG files (*.png)")
-        if filename:
-            self.o3d_placeholder.setText(self.o3d_placeholder.text() + f"\n\nScreenshot will be saved when using Interactive 3D View\nFilename: {filename}")
-
-class MatplotlibWidget(QWidget):
-    """Matplotlib 2D visualization widget"""
-    
-    def __init__(self):
-        super().__init__()
-        self.setup_ui()
-    
-    def setup_ui(self):
-        layout = QVBoxLayout()
-        
-        self.figure = Figure(figsize=(12, 8))
-        self.canvas = FigureCanvas(self.figure)
-        
-        layout.addWidget(self.canvas)
-        self.setLayout(layout)
-    
-    def update_pointcloud(self, xyz, intensity=None, subsample=5000):
-        """Update 2D point cloud display"""
-        self.figure.clear()
-        
-        # Subsample for performance
-        if len(xyz) > subsample:
-            indices = np.random.choice(len(xyz), subsample, replace=False)
-            xyz_sub = xyz[indices]
-            intensity_sub = intensity[indices] if intensity is not None else None
-        else:
-            xyz_sub = xyz
-            intensity_sub = intensity
-        
-        # Create subplots
-        ax1 = self.figure.add_subplot(2, 2, 1)
-        ax2 = self.figure.add_subplot(2, 2, 2)
-        ax3 = self.figure.add_subplot(2, 2, 3)
-        ax4 = self.figure.add_subplot(2, 2, 4)
-        
-        color_data = intensity_sub if intensity_sub is not None else xyz_sub[:, 2]
-        
-        # Top view (X-Y)
-        scatter1 = ax1.scatter(xyz_sub[:, 0], xyz_sub[:, 1], c=color_data, s=1, alpha=0.6, cmap='viridis')
-        ax1.set_xlabel('X (meters)')
-        ax1.set_ylabel('Y (meters)')
-        ax1.set_title('Top View (X-Y)')
-        ax1.axis('equal')
-        ax1.grid(True, alpha=0.3)
-        
-        # Side view (X-Z)
-        scatter2 = ax2.scatter(xyz_sub[:, 0], xyz_sub[:, 2], c=color_data, s=1, alpha=0.6, cmap='viridis')
-        ax2.set_xlabel('X (meters)')
-        ax2.set_ylabel('Z (meters)')
-        ax2.set_title('Side View (X-Z)')
-        ax2.grid(True, alpha=0.3)
-        
-        # Front view (Y-Z)
-        scatter3 = ax3.scatter(xyz_sub[:, 1], xyz_sub[:, 2], c=color_data, s=1, alpha=0.6, cmap='viridis')
-        ax3.set_xlabel('Y (meters)')
-        ax3.set_ylabel('Z (meters)')
-        ax3.set_title('Front View (Y-Z)')
-        ax3.grid(True, alpha=0.3)
-        
-        # Height distribution
-        ax4.hist(xyz_sub[:, 2], bins=50, alpha=0.7, color='skyblue', edgecolor='black')
-        ax4.set_xlabel('Z Coordinate (meters)')
-        ax4.set_ylabel('Point Count')
-        ax4.set_title('Height Distribution')
-        ax4.grid(True, alpha=0.3)
-        
-        self.figure.tight_layout()
-        self.canvas.draw()
 
 class PointCloudViewer(QMainWindow):
     """Main application window"""
@@ -348,10 +29,17 @@ class PointCloudViewer(QMainWindow):
         self.current_intensity = None
         self.current_format = None
         self.bin_files = []
+        self.load_thread = None  # Track loading thread
+        
+        # File navigation variables
+        self.current_frame_index = 0
         
         # Enable drag and drop
         self.setAcceptDrops(True)
         self.drag_active = False
+        
+        # Auto 3D view control
+        self.auto_open_3d_view = False  # Controls whether to auto-open 3D view after loading
         
         self.setup_ui()
         self.setup_connections()
@@ -359,6 +47,9 @@ class PointCloudViewer(QMainWindow):
     def setup_ui(self):
         self.setWindowTitle("Point Cloud Viewer - Qt + Open3D")
         self.setGeometry(100, 100, 1400, 900)
+        
+        # Create menu bar
+        self.create_menu_bar()
         
         # Central widget
         central_widget = QWidget()
@@ -412,6 +103,29 @@ class PointCloudViewer(QMainWindow):
         list_layout.addWidget(self.file_list)
         layout.addWidget(list_group)
         
+        # File navigation controls
+        navigation_group = QGroupBox("File Navigation")
+        navigation_layout = QVBoxLayout(navigation_group)
+        
+        # Navigation buttons
+        navigation_buttons = QHBoxLayout()
+        self.prev_btn = QPushButton("⏮ Previous")
+        self.next_btn = QPushButton("⏭ Next")
+        
+        self.prev_btn.setMaximumWidth(80)
+        self.next_btn.setMaximumWidth(80)
+        
+        navigation_buttons.addWidget(self.prev_btn)
+        navigation_buttons.addWidget(self.next_btn)
+        navigation_layout.addLayout(navigation_buttons)
+        
+        # Current file info
+        self.frame_info_label = QLabel("File: 0 / 0")
+        self.frame_info_label.setStyleSheet("color: #666; font-size: 11px;")
+        navigation_layout.addWidget(self.frame_info_label)
+        
+        layout.addWidget(navigation_group)
+        
         # Format selection
         format_group = QGroupBox("Format Settings")
         format_layout = QVBoxLayout(format_group)
@@ -425,7 +139,7 @@ class PointCloudViewer(QMainWindow):
         format_layout.addWidget(self.format_combo)
         
         layout.addWidget(format_group)
-        
+
         # Display settings
         display_group = QGroupBox("Display Settings")
         display_layout = QVBoxLayout(display_group)
@@ -494,12 +208,57 @@ class PointCloudViewer(QMainWindow):
         
         return splitter
     
+    def create_menu_bar(self):
+        """Create application menu bar"""
+        menubar = self.menuBar()
+        
+        # File Menu
+        file_menu = menubar.addMenu('&File')
+        
+        # Load actions
+        load_file_action = file_menu.addAction('&Open File...')
+        load_file_action.setShortcut('Ctrl+O')
+        load_file_action.triggered.connect(self.load_single_file)
+        
+        load_dir_action = file_menu.addAction('Open &Directory...')
+        load_dir_action.setShortcut('Ctrl+D')
+        load_dir_action.triggered.connect(self.load_directory)
+        
+        file_menu.addSeparator()
+        
+        # Exit action
+        exit_action = file_menu.addAction('E&xit')
+        exit_action.setShortcut('Ctrl+Q')
+        exit_action.triggered.connect(self.close)
+        
+        # Tools Menu
+        tools_menu = menubar.addMenu('&Tools')
+        # View Menu
+        view_menu = menubar.addMenu('&View')
+        
+        # Display update action
+        update_display_action = view_menu.addAction('&Update Display')
+        update_display_action.setShortcut('F5')
+        update_display_action.triggered.connect(self.update_display)
+        
+        # Help Menu
+        help_menu = menubar.addMenu('&Help')
+        
+        about_action = help_menu.addAction('&About')
+        about_action.triggered.connect(self.show_about)
+    
     def setup_connections(self):
         """Setup signal connections"""
         self.load_file_btn.clicked.connect(self.load_single_file)
         self.load_dir_btn.clicked.connect(self.load_directory)
         self.file_list.currentRowChanged.connect(self.on_file_selected)
         self.update_display_btn.clicked.connect(self.update_display)
+        
+        # File navigation connections
+        self.prev_btn.clicked.connect(self.previous_file)
+        self.next_btn.clicked.connect(self.next_file)
+        
+        # Conversion connections
         
         # Auto update
         self.point_size_spin.valueChanged.connect(self.on_display_setting_changed)
@@ -512,7 +271,28 @@ class PointCloudViewer(QMainWindow):
             self, "Select Point Cloud File", "", "Binary files (*.bin);;All files (*.*)")
         
         if file_path:
-            self.load_pointcloud_file(file_path)
+            # Set up single file as a sequence of one
+            self.bin_files = [file_path]
+            self.current_files = self.bin_files
+            self.current_frame_index = 0
+            self.current_index = 0
+            self.auto_open_3d_view = True  # Auto-open 3D view for single file
+            
+            # Update file list to show the loaded file
+            self.file_list.clear()
+            filename = os.path.basename(file_path)
+            self.file_list.addItem(filename)
+            
+            # Temporarily disconnect to avoid triggering on_file_selected
+            self.file_list.currentRowChanged.disconnect()
+            self.file_list.setCurrentRow(0)
+            self.file_list.currentRowChanged.connect(self.on_file_selected)
+            
+            # Update frame info
+            self.update_frame_info()
+            
+            # Load the file asynchronously
+            QTimer.singleShot(100, lambda: self.load_pointcloud_file(file_path))
     
     def load_directory(self):
         """Load directory"""
@@ -522,6 +302,8 @@ class PointCloudViewer(QMainWindow):
             # Search for bin files
             self.bin_files = glob.glob(os.path.join(dir_path, "**", "*.bin"), recursive=True)
             self.bin_files.sort()
+            self.current_files = self.bin_files  # For conversion compatibility
+            self.auto_open_3d_view = False  # Don't auto-open 3D view for directory (multiple files)
             
             # Update file list
             self.file_list.clear()
@@ -532,11 +314,35 @@ class PointCloudViewer(QMainWindow):
             if len(self.bin_files) > 100:
                 self.file_list.addItem(f"... and {len(self.bin_files) - 100} more files")
             
-            self.statusBar().showMessage(f"Found {len(self.bin_files)} bin files")
+            # Reset frame index and update frame info
+            self.current_frame_index = 0
+            self.current_index = 0  # For conversion compatibility
+            self.update_frame_info()
+            
+            # Highlight first item and load first file asynchronously
+            if len(self.bin_files) > 0:
+                # Temporarily disconnect to avoid triggering on_file_selected
+                self.file_list.currentRowChanged.disconnect()
+                self.file_list.setCurrentRow(0)
+                self.file_list.currentRowChanged.connect(self.on_file_selected)
+                
+                QTimer.singleShot(100, lambda: self.load_pointcloud_file(self.bin_files[0]))
+            
+            self.statusBar().showMessage(f"Loaded {len(self.bin_files)} bin files - ready for navigation")
     
     def on_file_selected(self, index):
         """File list selection event"""
+        print(f"DEBUG: on_file_selected called with index={index}, bin_files count={len(self.bin_files)}")
         if 0 <= index < len(self.bin_files):
+            # Update current frame index and load the file
+            self.current_frame_index = index
+            self.current_index = index  # For conversion compatibility
+            self.update_frame_info()
+            
+            # Don't auto-open 3D view when manually selecting from list
+            # (user is likely browsing through multiple files)
+            self.auto_open_3d_view = False
+            print(f"DEBUG: on_file_selected - set auto_open_3d_view = False")
             self.load_pointcloud_file(self.bin_files[index])
     
     def load_pointcloud_file(self, file_path):
@@ -547,6 +353,11 @@ class PointCloudViewer(QMainWindow):
         self.statusBar().showMessage(f"Loading: {os.path.basename(file_path)}")
         self.progress_bar.setVisible(True)
         self.progress_bar.setValue(0)
+        
+        # Clean up previous thread if exists
+        if self.load_thread is not None and self.load_thread.isRunning():
+            self.load_thread.quit()
+            self.load_thread.wait()
         
         # Create loading thread
         format_type = self.format_combo.currentText()
@@ -594,8 +405,9 @@ class PointCloudViewer(QMainWindow):
             subsample = self.subsample_spin.value()
             color_mode = self.color_mode_combo.currentText()
             
-            # Update Open3D display
-            self.open3d_widget.update_pointcloud(self.current_xyz, self.current_intensity, point_size, color_mode)
+            print(f"DEBUG: update_display - auto_open_3d_view = {self.auto_open_3d_view}")
+            # Update Open3D display (with auto-open control)
+            self.open3d_widget.update_pointcloud(self.current_xyz, self.current_intensity, point_size, color_mode, auto_open=self.auto_open_3d_view)
             
             # Update Matplotlib display
             self.matplotlib_widget.update_pointcloud(self.current_xyz, self.current_intensity, subsample)
@@ -609,31 +421,28 @@ class PointCloudViewer(QMainWindow):
     
     def dragEnterEvent(self, event):
         """Handle drag enter event"""
-        # 检查是否有3D窗口打开
-        if self.open3d_widget.is_3d_view_open:
-            self.statusBar().showMessage("⚠️ Please close the 3D view window first to load new point clouds")
-            event.ignore()
-            return
-            
+        # Note: With threaded 3D view, we can now load new point clouds even when 3D view is open
+        # The old 3D view will be automatically closed when loading new data
+
         if event.mimeData().hasUrls():
             # Check if any of the dragged files are .bin files or directories
             urls = event.mimeData().urls()
             has_bin_or_dir = False
-            
+
             for url in urls:
                 if url.isLocalFile():
                     file_path = url.toLocalFile()
                     if file_path.lower().endswith('.bin') or os.path.isdir(file_path):
                         has_bin_or_dir = True
                         break
-            
+
             if has_bin_or_dir:
                 event.acceptProposedAction()
                 self.drag_active = True
                 self.setStyleSheet("QMainWindow { background-color: #e8f4fd; border: 2px dashed #4a90e2; }")
-                self.statusBar().showMessage("Drop files/folders to load point clouds")
+                self.statusBar().showMessage("Drop files/folders to load point clouds (3D views will be updated)")
                 return
-        
+
         event.ignore()
         
     def dragMoveEvent(self, event):
@@ -655,40 +464,76 @@ class PointCloudViewer(QMainWindow):
             urls = event.mimeData().urls()
             bin_files = []
             
-            for url in urls:
+            print(f"DEBUG: dropEvent received {len(urls)} URLs")
+            
+            for i, url in enumerate(urls):
+                print(f"DEBUG: Processing URL[{i}]: {url.toString()}")
                 if url.isLocalFile():
                     file_path = url.toLocalFile()
+                    print(f"DEBUG: Local file path: {file_path}")
                     if file_path.lower().endswith('.bin'):
                         bin_files.append(file_path)
+                        print(f"DEBUG: Added .bin file: {os.path.basename(file_path)}")
                     elif os.path.isdir(file_path):
+                        print(f"DEBUG: Directory detected, searching for .bin files...")
                         # If a directory is dropped, find all .bin files in it
                         import glob
                         dir_bins = glob.glob(os.path.join(file_path, "**", "*.bin"), recursive=True)
                         bin_files.extend(dir_bins)
+                        print(f"DEBUG: Found {len(dir_bins)} .bin files in directory")
+                    else:
+                        print(f"DEBUG: Skipped (not .bin file or directory): {file_path}")
+                else:
+                    print(f"DEBUG: Skipped (not local file): {url.toString()}")
+            
+            print(f"DEBUG: Total bin_files collected: {len(bin_files)}")
             
             if bin_files:
-                if len(bin_files) == 1:
-                    # Single file - load directly
-                    self.load_pointcloud_file(bin_files[0])
-                    self.statusBar().showMessage(f"Loaded: {os.path.basename(bin_files[0])}")
+                # Always sort files and set up the lists
+                self.bin_files = sorted(bin_files)
+                self.current_files = self.bin_files  # For conversion compatibility
+                
+                # Set auto 3D view based on file count
+                self.auto_open_3d_view = (len(self.bin_files) == 1)
+                print(f"DEBUG: dropEvent - {len(self.bin_files)} files, auto_open_3d_view = {self.auto_open_3d_view}")
+                
+                # Clear and update file list - always show ALL files up to 100
+                self.file_list.clear()
+                print(f"DEBUG: file_list cleared")
+                
+                for i, file_path in enumerate(self.bin_files[:100]):  # Show first 100
+                    filename = os.path.basename(file_path)
+                    self.file_list.addItem(filename)
+                    print(f"DEBUG: Added to file_list[{i}]: {filename}")
+                
+                if len(self.bin_files) > 100:
+                    self.file_list.addItem(f"... and {len(self.bin_files) - 100} more files")
+                    print(f"DEBUG: Added summary item")
+                
+                print(f"DEBUG: file_list.count() = {self.file_list.count()}")
+                
+                # Reset frame index and update frame info
+                self.current_frame_index = 0
+                self.current_index = 0  # For conversion compatibility
+                self.update_frame_info()
+                
+                # Temporarily disconnect file list signal to avoid triggering on_file_selected
+                self.file_list.currentRowChanged.disconnect()
+                
+                # Highlight first item in the list
+                self.file_list.setCurrentRow(0)
+                
+                # Reconnect the signal
+                self.file_list.currentRowChanged.connect(self.on_file_selected)
+                
+                # Load the first file asynchronously (after UI is updated)
+                QTimer.singleShot(100, lambda: self.load_pointcloud_file(self.bin_files[0]))
+                
+                # Status message based on file count
+                if len(self.bin_files) == 1:
+                    self.statusBar().showMessage(f"Loaded: {os.path.basename(self.bin_files[0])}")
                 else:
-                    # Multiple files - update file list and load first one
-                    self.bin_files = sorted(bin_files)
-                    self.file_list.clear()
-                    
-                    for i, file_path in enumerate(self.bin_files[:100]):  # Show first 100
-                        filename = os.path.basename(file_path)
-                        self.file_list.addItem(f"{filename}")
-                    
-                    if len(self.bin_files) > 100:
-                        self.file_list.addItem(f"... and {len(self.bin_files) - 100} more files")
-                    
-                    # Load the first file
-                    if self.bin_files:
-                        self.load_pointcloud_file(self.bin_files[0])
-                        self.file_list.setCurrentRow(0)  # Highlight first item
-                    
-                    self.statusBar().showMessage(f"Loaded {len(bin_files)} .bin files, displaying first file")
+                    self.statusBar().showMessage(f"Loaded {len(self.bin_files)} .bin files - ready for navigation")
                 
                 event.acceptProposedAction()
             else:
@@ -700,6 +545,161 @@ class PointCloudViewer(QMainWindow):
         # Reset drag styling
         self.drag_active = False
         self.setStyleSheet("")
+    
+    # ========== File Navigation Methods ==========
+    
+    def update_frame_info(self):
+        """Update file information display"""
+        total_files = len(self.bin_files)
+        current_file = self.current_frame_index + 1 if total_files > 0 else 0
+        self.frame_info_label.setText(f"File: {current_file} / {total_files}")
+    
+    def previous_file(self):
+        """Go to previous file"""
+        if not self.bin_files:
+            return
+        
+        self.current_frame_index -= 1
+        if self.current_frame_index < 0:
+            self.current_frame_index = 0
+            return
+        
+        self.load_frame(self.current_frame_index)
+    
+    def next_file(self):
+        """Go to next file"""
+        if not self.bin_files:
+            return
+        
+        self.current_frame_index += 1
+        if self.current_frame_index >= len(self.bin_files):
+            self.current_frame_index = len(self.bin_files) - 1
+            return
+        
+        self.load_frame(self.current_frame_index)
+    
+    def load_frame(self, frame_index):
+        """Load specific file by index"""
+        if 0 <= frame_index < len(self.bin_files):
+            self.current_frame_index = frame_index
+            self.current_index = frame_index  # For conversion compatibility
+            file_path = self.bin_files[frame_index]
+            
+            # Update UI
+            self.update_frame_info()
+            
+            # Temporarily disconnect to avoid triggering on_file_selected
+            self.file_list.currentRowChanged.disconnect()
+            self.file_list.setCurrentRow(frame_index)
+            self.file_list.currentRowChanged.connect(self.on_file_selected)
+            
+            # Don't auto-open 3D view during file navigation
+            self.auto_open_3d_view = False
+            
+            # Load the point cloud
+            self.load_pointcloud_file(file_path)
+            
+            # Update status
+            filename = os.path.basename(file_path)
+            self.statusBar().showMessage(f"File {frame_index + 1}: {filename}")
+    
+    def keyPressEvent(self, event):
+        """Handle keyboard shortcuts for file navigation"""
+        key = event.key()
+        
+        if key == Qt.Key_Left:  # Left arrow: Previous file
+            self.previous_file()
+        elif key == Qt.Key_Right:  # Right arrow: Next file
+            self.next_file()
+        elif key == Qt.Key_Home:  # Home: Go to first file
+            if self.bin_files:
+                self.load_frame(0)
+        elif key == Qt.Key_End:  # End: Go to last file
+            if self.bin_files:
+                self.load_frame(len(self.bin_files) - 1)
+        else:
+            super().keyPressEvent(event)
+    
+    def show_about(self):
+        """Show about dialog"""
+        about_text = """
+<h3>Point Cloud Viewer</h3>
+<p><b>Version:</b> 1.0</p>
+<p><b>Description:</b> Interactive 3D point cloud visualization tool</p>
+
+<p><b>Features:</b></p>
+<ul>
+<li>Multi-format point cloud loading (KITTI, NCLT, Oxford, Boreas, etc.)</li>
+<li>3D visualization with Open3D</li>
+<li>2D scatter plots with Matplotlib</li>
+<li>File navigation controls</li>
+<li>Drag & drop file loading</li>
+<li>Format validation and analysis</li>
+</ul>
+
+<p><b>Shortcuts:</b></p>
+<ul>
+<li>Ctrl+O: Open File</li>
+<li>Ctrl+D: Open Directory</li>
+<li>F5: Update Display</li>
+<li>Space: Play/Pause Sequence</li>
+<li>Esc: Stop Sequence</li>
+</ul>
+
+<p><b>Supported Formats:</b> KITTI, NCLT, Oxford RobotCar, Boreas, and various binary formats</p>
+        """
+
+        QMessageBox.about(self, "About Point Cloud Viewer", about_text)
+
+    def closeEvent(self, event):
+        """Handle application closing with comprehensive cleanup"""
+        try:
+            print("Closing application, cleaning up resources...")
+            
+            # Stop playback first
+            if hasattr(self, 'is_playing') and self.is_playing:
+                self.playback_timer.stop()
+                self.is_playing = False
+            
+            # Clean up all timers
+            if hasattr(self, 'playback_timer') and self.playback_timer is not None:
+                self.playback_timer.stop()
+                self.playback_timer.deleteLater()
+                self.playback_timer = None
+            
+            # Clean up loading thread with timeout
+            if hasattr(self, 'load_thread') and self.load_thread is not None:
+                if self.load_thread.isRunning():
+                    self.load_thread.quit()
+                    if not self.load_thread.wait(3000):  # Wait up to 3 seconds
+                        print("Warning: Loading thread did not stop gracefully")
+                        self.load_thread.terminate()
+                        self.load_thread.wait(1000)
+                self.load_thread.deleteLater()
+                self.load_thread = None
+            
+            # Comprehensive Open3D cleanup
+            if hasattr(self, 'open3d_widget') and self.open3d_widget is not None:
+                try:
+                    print("Cleaning up Open3D widget and threads...")
+
+                    # First close any open 3D views
+                    self.open3d_widget.close_3d_view()
+
+                    # Then cleanup all resources including threads
+                    self.open3d_widget.cleanup_resources()
+
+                except Exception as e:
+                    print(f"Error cleaning up Open3D widget: {e}")
+            
+            # Force garbage collection to help with memory cleanup
+            gc.collect()
+            
+        except Exception as e:
+            print(f"Error during application cleanup: {e}")
+        finally:
+            # Always accept the event to ensure the application closes
+            event.accept()
 
 def main():
     # Suppress Qt file system watcher errors

@@ -3,6 +3,7 @@ NCLT dataset point cloud loader
 """
 
 import struct
+import os
 import numpy as np
 from typing import Tuple, Optional
 from .base_loader import BaseLoader
@@ -135,8 +136,39 @@ class NcltLoader(BaseLoader):
             return self._load_fallback(file_path)
     
     def _load_fallback(self, file_path: str) -> Tuple[np.ndarray, Optional[np.ndarray]]:
-        """Fallback loading method for NCLT files"""
+        """Fallback loading method for NCLT files - handle raw 8-byte point format"""
         try:
+            # Try loading as raw 8-byte points (x,y,z as uint16 + intensity,laser_id as uint8)
+            file_size = os.path.getsize(file_path)
+            if file_size % 8 == 0:  # Each point is 8 bytes
+                points_data = []
+                with open(file_path, 'rb') as f:
+                    while True:
+                        data = f.read(8)
+                        if len(data) < 8:
+                            break
+                        
+                        # Unpack: x, y, z as uint16, intensity and laser_id as uint8
+                        x_raw, y_raw, z_raw, intensity, laser_id = struct.unpack('<HHHBB', data)
+                        
+                        # Apply NCLT coordinate scaling
+                        scaling = 0.005  # 5 mm resolution
+                        offset = -100.0
+                        x = x_raw * scaling + offset
+                        y = y_raw * scaling + offset  
+                        z = z_raw * scaling + offset
+                        
+                        points_data.append([x, y, z, intensity])
+                
+                if points_data:
+                    points = np.array(points_data)
+                    xyz = points[:, :3]
+                    intensity = points[:, 3]
+                    
+                    if self.validate_coordinates(xyz, max_range=1000.0):
+                        return xyz, intensity
+            
+            # If 8-byte format doesn't work, try float32 format
             points = np.fromfile(file_path, dtype=np.float32)
             if len(points) % 5 == 0:
                 points = points.reshape(-1, 5)
@@ -144,6 +176,7 @@ class NcltLoader(BaseLoader):
                 if self.validate_coordinates(xyz, max_range=1000.0):
                     intensity = points[:, 3]
                     return xyz, intensity
+            
             raise ValueError("Fallback method failed")
         except Exception as e:
             raise ValueError(f"Cannot parse NCLT format: {str(e)}")

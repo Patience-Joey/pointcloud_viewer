@@ -1,6 +1,6 @@
 # Point Cloud Viewer / 点云查看器 
 
-[![Python](https://img.shields.io/badge/python-3.7+-blue.svg)](https://www.python.org/downloads/)
+[![Python](https://img他.shields.io/badge/python-3.7+-blue.svg)](https://www.python.org/downloads/)
 [![PyQt5](https://img.shields.io/badge/GUI-PyQt5-green.svg)](https://pypi.org/project/PyQt5/)
 [![Open3D](https://img.shields.io/badge/3D-Open3D-orange.svg)](http://www.open3d.org/)
 
@@ -10,12 +10,14 @@
 
 - 🚀 **自动格式检测**: 支持多种点云数据格式的自动识别
 - 🎯 **实时3D可视化**: 基于Open3D的高质量3D渲染，自动打开3D视角
+- 🎬 **序列播放**: 支持点云序列的自动播放，像视频一样浏览点云数据
 - 📊 **2D多视角显示**: 提供顶视图、侧视图和高度分布图
 - 🎨 **多种着色模式**: 按高度、强度、距离等方式着色
 - 📁 **拖拽支持**: 支持文件和文件夹的拖拽加载
+- ⌨️ **快捷键控制**: 丰富的键盘快捷键支持序列播放
 - 🔧 **模块化架构**: 易于扩展新的数据集格式
 
-**目前支持的数据集格式**: KITTI, NCLT, Oxford, Boreas 及通用XYZ格式
+**目前支持的数据集格式**: KITTI, KITTI处理格式, NCLT, Oxford, Boreas, Boreas处理格式
 
 ## 🚀 快速开始
 
@@ -30,9 +32,11 @@ python pointcloud_viewer.py
 ```
 
 ### 使用方法
-1. **加载点云**: 拖拽.bin文件到程序窗口或使用按钮加载
-2. **3D查看**: 程序会自动打开3D视角，支持鼠标交互
-3. **调整设置**: 修改点大小、颜色模式等显示参数
+1. **单个点云**: 拖拽单个.bin文件到程序窗口或使用按钮加载
+2. **序列播放**: 拖拽包含多个.bin文件的文件夹到程序窗口
+3. **3D查看**: 程序会自动打开3D视角，支持鼠标交互
+4. **播放控制**: 使用播放按钮或快捷键控制序列播放
+5. **调整设置**: 修改点大小、颜色模式、播放速度等参数
 
 ## 🛠️ 项目结构
 
@@ -44,9 +48,10 @@ pointcloud_viewer/
 │   ├── __init__.py               # 模块初始化
 │   ├── base_loader.py            # 基础加载器类
 │   ├── kitti_loader.py           # KITTI数据集加载器
+│   ├── kitti_processed_loader.py # KITTI处理格式加载器
 │   ├── nclt_loader.py            # NCLT数据集加载器
 │   ├── oxford_loader.py          # Oxford数据集加载器
-│   ├── boreas_loader.py          # Boreas数据集加载器
+│   ├── boreas_loader.py          # Boreas数据集加载器(修正)
 │   ├── generic_loader.py         # 通用格式加载器
 │   └── loader_manager.py         # 加载器管理器
 ├── CHANGES.md                    # 更新日志
@@ -54,15 +59,12 @@ pointcloud_viewer/
 ```
 
 #### 数据集专用加载器
-- **KittiLoader**: KITTI数据集专用加载器
+- **KittiLoader**: KITTI数据集专用加载器 (4 float32: XYZI)
+- **KittiProcessedLoader**: KITTI处理格式加载器 (3 float64: XYZ)
 - **NcltLoader**: NCLT数据集专用加载器
 - **OxfordLoader**: Oxford RobotCar数据集专用加载器
-- **BoreasLoader**: Boreas数据集专用加载器
-
-#### 通用格式加载器
-- **XyzFloat32Loader**: 3D坐标（float32）
-- **XyzFloat64Loader**: 3D坐标（float64）
-- **XyziFloat32Loader**: 3D坐标 + 强度（float32）
+- **BoreasLoader**: Boreas数据集专用加载器 (6 float32: XYZI + 附加信息)
+- **BoreasProcessedLoader**: Boreas处理格式加载器 (支持多种格式)
 
 ### 3. 管理器模式
 - **LoaderManager**: 统一管理所有加载器
@@ -88,7 +90,7 @@ xyz, intensity, format_name = loader_manager.load_pointcloud(file_path)
 ```python
 # 支持的格式类型
 formats = loader_manager.get_available_formats()
-# ['auto', 'kitti', 'nclt', 'oxford', 'boreas', 'xyz_float32', 'xyz_float64', 'xyzi_float32']
+# ['auto', 'kitti', 'kitti_processed', 'boreas_processed', 'nclt', 'oxford', 'boreas']
 
 xyz, intensity, format_name = loader_manager.load_pointcloud(file_path, 'kitti')
 ```
@@ -113,6 +115,14 @@ class NewFormatLoader(BaseLoader):
 ```
 
 ## 🎨 显示功能
+
+#### 播放控制方法
+- **鼠标控制**: 使用界面播放控制按钮
+- **键盘快捷键**: 
+  - `空格键`: 播放/暂停
+  - `←` / `→`: 上一帧/下一帧
+  - `Home` / `End`: 跳转到首帧/末帧
+  - `Escape`: 停止播放并重置
 
 ### 3D可视化
 - **高质量渲染**: Open3D提供的专业级3D渲染
@@ -140,11 +150,12 @@ class NewFormatLoader(BaseLoader):
 
 ## 🔍 应用场景
 
-- **自动驾驶**: 激光雷达数据可视化和分析
-- **机器人导航**: SLAM算法的点云数据验证
-- **研究教学**: 点云处理算法的可视化教学
-- **数据标注**: 3D场景理解和标注工作
-- **算法调试**: 点云处理流程的中间结果查看
+- **自动驾驶**: 激光雷达数据可视化和分析，序列播放查看车辆行驶轨迹
+- **机器人导航**: SLAM算法的点云数据验证，动态观察环境变化
+- **研究教学**: 点云处理算法的可视化教学，序列演示算法效果
+- **数据标注**: 3D场景理解和标注工作，时序数据分析
+- **算法调试**: 点云处理流程的中间结果查看，帧间变化分析
+- **质量检查**: 点云采集质量评估，异常帧快速定位
 
 ## 💡 优势
 
